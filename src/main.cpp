@@ -82,6 +82,29 @@ int main(int argc, char* argv[]) {
     std::cerr << "Logs from your program will appear here!" << std::endl;
 
     // TODO: Uncomment the line below to pass the first stage
+    json message = result["choices"][0]["message"].get<json>();
+
+    if (!message.contains("tool_calls") || message["tool_calls"].empty()) {
+        std::cout << message["content"].get<std::string>();
+        return 0;
+    }
+
+    json tool_call = message["tool_calls"][0].get<json>();
+    auto function_name = tool_call["function"]["name"].get<std::string>();
+    json function_args =
+        json::parse(tool_call["function"]["arguments"].get<std::string>());
+
+    if (function_name == "Read") {
+        auto path = function_args["file_path"].get<std::string>();
+        std::ifstream f(path);
+        std::string s{std::istreambuf_iterator<char>(f),
+                    std::istreambuf_iterator<char>()};
+        std::cout << s;
+    }
+
+    return 0;
+
+    // TODO: Uncomment the line below to pass the first stage
     std::cout << result["choices"][0]["message"]["content"].get<std::string>();
 
     return 0;
