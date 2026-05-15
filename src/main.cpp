@@ -1,120 +1,121 @@
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #include <cpr/cpr.h>
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
+namespace fs = std::filesystem;
 
-int main(int argc, char* argv[]) {
-    if (argc < 3 || std::string(argv[1]) != "-p") {
-        std::cerr << "Expected first argument to be '-p'" << std::endl;
-        return 1;
-    }
+int main(int argc, char *argv[]) {
+  if (argc < 3 || std::string(argv[1]) != "-p")
+    return 1;
 
-    std::string prompt = argv[2];
+  std::string prompt = argv[2];
+  const char *api_key_env = std::getenv("OPENROUTER_API_KEY");
+  const char *base_url_env = std::getenv("OPENROUTER_BASE_URL");
+  std::string api_key = api_key_env ? api_key_env : "";
+  std::string base_url = base_url_env ? base_url_env : "https://openrouter.ai";
 
-    if (prompt.empty()) {
-        std::cerr << "Prompt must not be empty" << std::endl;
-        return 1;
-    }
+  if (api_key.empty())
+    return 1;
 
-    const char* api_key_env = std::getenv("OPENROUTER_API_KEY");
-    const char* base_url_env = std::getenv("OPENROUTER_BASE_URL");
+  // 1. Initialize message history
+  json messages = json::array({{{"role", "user"}, {"content", prompt}}});
 
-    std::string api_key = api_key_env ? api_key_env : "";
-    std::string base_url = base_url_env ? base_url_env : "https://openrouter.ai/api/v1";
+  // 2. Define tools
+  json tools = {{{"type", "function"},
+                 {"function",
+                  {{"name", "Read"},
+                   {"description", "Read a file"},
+                   {"parameters",
+                    {{"type", "object"},
+                     {"properties", {{"file_path", {{"type", "string"}}}}},
+                     {"required", {"file_path"}}}}}}},
+                {{"type", "function"},
+                 {"function",
+                  {{"name", "Write"},
+                   {"description", "Write a file"},
+                   {"parameters",
+                    {{"type", "object"},
+                     {"properties",
+                      {{"file_path", {{"type", "string"}}},
+                       {"content", {{"type", "string"}}}}},
+                     {"required", {"file_path", "content"}}}}}}}};
 
-    if (api_key.empty()) {
-        std::cerr << "OPENROUTER_API_KEY is not set" << std::endl;
-        return 1;
-    }
+  while (true) {
+    json body = {{"model", "anthropic/claude-haiku-4.5"},
+                 {"messages", messages},
+                 {"tools", tools}};
 
-    json messages = json::array({{{"role", "user"}, {"content", prompt}}});
-
-    while (true) {
-        json request_body = {
-        {"model", "anthropic/claude-haiku-4.5"},
-        {"messages", messages},
-        {"tools", json::array({
-            {
-                {"type", "function"},
-                {"function", {
-                    {"name", "Read"},
-                    {"description", "Read and return the contents of a file"},
-                    {"parameters", {
-                        {"type", "object"},
-                        {"properties", {
-                            {"file_path", {
-                                {"type", "string"},
-                                {"description", "The path to the file to read"}
-                            }}
-                        }},
-                        {"required", json::array({"file_path"})}
-                    }}
-                }}
-            }    
-        })}
-    };
-
-    cpr::Response response = cpr::Post(
-        cpr::Url{base_url + "/chat/completions"},
-        cpr::Header{
-            {"Authorization", "Bearer " + api_key},
-            {"Content-Type", "application/json"}
-        },
-        cpr::Body{request_body.dump()}
-    );
+    cpr::Response response =
+        cpr::Post(cpr::Url{base_url + "/chat/completions"},
+                  cpr::Header{{"Authorization", "Bearer " + api_key},
+                              {"Content-Type", "application/json"}},
+                  cpr::Body{body.dump()});
 
     if (response.status_code != 200) {
-        std::cerr << "HTTP error: " << response.status_code << std::endl;
-        return 1;
+      std::cerr << "API Error: " << response.text << std::endl;
+      return 1;
     }
 
     json result = json::parse(response.text);
+    json assistant_msg = result["choices"][0]["message"];
 
-    if (!result.contains("choices") || result["choices"].empty()) {
-        std::cerr << "No choices in response" << std::endl;
-        return 1;
-    }
+    // OpenRouter sometimes returns "null" content, nlohmann handles this with
+    // .is_null()
+    messages.push_back(assistant_msg);
 
-    // You can use print statements as follows for debugging, they'll be visible when running tests.
-    std::cerr << "Logs from your program will appear here!" << std::endl;
-
-    // TODO: Uncomment the line below to pass the first stage
-    json message = result["choices"][0]["message"].get<json>();
-    messages.push_back(message);
-
-    if (!message.contains("tool_calls") || message["tool_calls"].empty()) {
-        std::cout << message["content"].get<std::string>();
-        return 0;
-    }
-    
-    for (auto &tool_call : message["tool_calls"]) {
-
-      auto function_name = tool_call["function"]["name"].get<std::string>();
-
-      json function_args =
-          json::parse(tool_call["function"]["arguments"].get<std::string>());
-
-      if (function_name == "Read") {
-
-        auto path = function_args["file_path"].get<std::string>();
-
-        std::ifstream f(path);
-
-        std::string s{std::istreambuf_iterator<char>(f),
-                      std::istreambuf_iterator<char>()};
-
-        messages.push_back({{"role", "tool"},
-                            {"tool_call_id", tool_call["id"]},
-                            {"content", s}});
+    // 3. Exit if no tool calls
+    if (!assistant_msg.contains("tool_calls") ||
+        assistant_msg["tool_calls"].is_null() ||
+        assistant_msg["tool_calls"].empty()) {
+      if (!assistant_msg["content"].is_null()) {
+        std::cout << assistant_msg["content"].get<std::string>() << std::endl;
       }
+      break;
     }
 
-    }
+    // 4. Handle Tool Calls
+    for (auto &tool_call : assistant_msg["tool_calls"]) {
+      std::string name = tool_call["function"]["name"];
+      std::string call_id = tool_call["id"];
+      json args =
+          json::parse(tool_call["function"]["arguments"].get<std::string>());
+      std::string tool_output;
 
-    return 0;
+      if (name == "Read") {
+        std::string path = args["file_path"];
+        std::ifstream f(path);
+        if (f) {
+          std::stringstream ss;
+          ss << f.rdbuf();
+          tool_output = ss.str();
+        } else {
+          tool_output = "Error: File '" + path + "' not found.";
+        }
+      } else if (name == "Write") {
+        std::string path = args["file_path"];
+        if (fs::path(path).has_parent_path())
+          fs::create_directories(fs::path(path).parent_path());
+        std::ofstream f(path);
+        if (f) {
+          f << args["content"].get<std::string>();
+          tool_output = "Success: File written to " + path;
+        } else {
+          tool_output = "Error: Could not write to " + path;
+        }
+      }
+
+      messages.push_back({{"role", "tool"},
+                          {"tool_call_id", call_id},
+                          {"content", tool_output}});
+    }
+  }
+  return 0;
 }
